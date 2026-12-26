@@ -126,7 +126,7 @@ func (st *videoMountState) bind(player *Player, res ui.Resources) {
 	deleteTextureSafe(oldRes, oldTex)
 
 	if register {
-		unsub := player.addFrameListener(st.onFrame, st.onPlayerClosed)
+		unsub := player.addFrameListener(st.onFrame, st.onPlayerReset)
 		st.mu.Lock()
 		if st.disposed || st.player != player {
 			st.mu.Unlock()
@@ -147,7 +147,7 @@ func (st *videoMountState) detach() {
 	st.bind(nil, nil)
 }
 
-func (st *videoMountState) onPlayerClosed() {
+func (st *videoMountState) onPlayerReset() {
 	st.mu.Lock()
 	oldRes := st.res
 	oldTex := st.texHandle

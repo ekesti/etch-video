@@ -39,7 +39,7 @@ type Player struct {
 
 	nextListenerID uint64
 	frameListeners map[uint64]func()
-	closeListeners map[uint64]func()
+	resetListeners map[uint64]func()
 
 	// Narrow reactive signals subscribed ONLY by leaf UI scopes.
 	stateSig ui.State[media.State]
@@ -286,7 +286,7 @@ func (p *Player) notifyFrame() {
 	userCB.EmitFrame()
 }
 
-func (p *Player) addFrameListener(onFrame, onClose func()) func() {
+func (p *Player) addFrameListener(onFrame, onReset func()) func() {
 	if p == nil {
 		return func() {}
 	}
@@ -303,20 +303,31 @@ func (p *Player) addFrameListener(onFrame, onClose func()) func() {
 		}
 		p.frameListeners[id] = onFrame
 	}
-	if onClose != nil {
-		if p.closeListeners == nil {
-			p.closeListeners = make(map[uint64]func(), 2)
+	if onReset != nil {
+		if p.resetListeners == nil {
+			p.resetListeners = make(map[uint64]func(), 2)
 		}
-		p.closeListeners[id] = onClose
+		p.resetListeners[id] = onReset
 	}
 	p.mu.Unlock()
 
 	return func() {
 		p.mu.Lock()
 		delete(p.frameListeners, id)
-		delete(p.closeListeners, id)
+		delete(p.resetListeners, id)
 		p.mu.Unlock()
 	}
+}
+
+func (p *Player) copyResetListenersLocked() []func() {
+	if len(p.resetListeners) == 0 {
+		return nil
+	}
+	fns := make([]func(), 0, len(p.resetListeners))
+	for _, fn := range p.resetListeners {
+		fns = append(fns, fn)
+	}
+	return fns
 }
 
 func (p *Player) nextFrame() (gpu.ExternalTextureDesc, bool) {
@@ -344,26 +355,37 @@ func (p *Player) Open(source string) error {
 	return p.OpenSource(media.ParseSource(source))
 }
 
-// OpenSource loads src into p.
+// OpenSource loads src into p, releasing any previously presented GPU texture
+// handle on mounted Video views before opening the new source.
 func (p *Player) OpenSource(src media.Source) error {
 	if p == nil {
 		return media.ErrClosed
 	}
-	be := p.liveBackend()
-	if be == nil {
+	p.mu.Lock()
+	if p.closed || p.backend == nil {
+		p.mu.Unlock()
 		return media.ErrClosed
 	}
-	p.mu.Lock()
+	be := p.backend
 	p.src = src
 	p.lastErr = nil
 	p.errSeq++
 	seq := p.errSeq
+	resetFns := p.copyResetListenersLocked()
 	p.mu.Unlock()
+
+	for _, fn := range resetFns {
+		fn()
+	}
 	p.errSig.Set(playerErrBox{seq: seq, err: nil})
 
 	err := be.Open(src)
 	if err != nil {
 		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return media.ErrClosed
+		}
 		p.lastErr = err
 		p.errSeq++
 		seq = p.errSeq
@@ -371,6 +393,13 @@ func (p *Player) OpenSource(src media.Source) error {
 		p.errSig.Set(playerErrBox{seq: seq, err: err})
 		p.stateSig.Set(media.StateError)
 		return err
+	}
+
+	p.mu.RLock()
+	closed := p.closed
+	p.mu.RUnlock()
+	if closed {
+		return media.ErrClosed
 	}
 	p.stateSig.Set(be.State())
 	p.metaSig.Set(be.Metadata())
@@ -388,7 +417,9 @@ func (p *Player) Play() error {
 	if err := be.Play(); err != nil {
 		return err
 	}
-	p.stateSig.Set(be.State())
+	if !p.Closed() {
+		p.stateSig.Set(be.State())
+	}
 	return nil
 }
 
@@ -401,7 +432,9 @@ func (p *Player) Pause() error {
 	if err := be.Pause(); err != nil {
 		return err
 	}
-	p.stateSig.Set(be.State())
+	if !p.Closed() {
+		p.stateSig.Set(be.State())
+	}
 	return nil
 }
 
@@ -425,8 +458,10 @@ func (p *Player) Seek(pos time.Duration) error {
 	if err := be.Seek(pos); err != nil {
 		return err
 	}
-	p.posSig.Set(be.Position())
-	p.stateSig.Set(be.State())
+	if !p.Closed() {
+		p.posSig.Set(be.Position())
+		p.stateSig.Set(be.State())
+	}
 	return nil
 }
 
@@ -635,19 +670,13 @@ func (p *Player) Close() error {
 	be := p.backend
 	p.backend = nil
 	p.frameListeners = nil
-	var closeFns []func()
-	if len(p.closeListeners) > 0 {
-		closeFns = make([]func(), 0, len(p.closeListeners))
-		for _, fn := range p.closeListeners {
-			closeFns = append(closeFns, fn)
-		}
-		p.closeListeners = nil
-	}
+	resetFns := p.copyResetListenersLocked()
+	p.resetListeners = nil
 	p.mu.Unlock()
 
 	// Detach mounted GPU textures before closing the backend so any in-flight
 	// frame OnRelease closures run while the backend can safely release resources.
-	for _, fn := range closeFns {
+	for _, fn := range resetFns {
 		fn()
 	}
 	p.stateSig.Set(media.StateIdle)

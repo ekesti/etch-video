@@ -556,6 +556,83 @@ func TestVideoSoftwareRenderProducesColoredPixels(t *testing.T) {
 	}
 }
 
+func TestVideoReopenClearsStaleTextureAndHandlesConcurrentClose(t *testing.T) {
+	t.Parallel()
+
+	mock := engine.NewMock(engine.MockConfig{
+		Width:      64,
+		Height:     36,
+		AsyncReady: true,
+		Format:     gpu.TexFormatNV12,
+	}, media.DefaultOptions(), media.Callbacks{})
+	player := view.NewPlayerWithBackend(mock)
+	defer player.Close()
+
+	if err := player.Open("clip1.mp4"); err != nil {
+		t.Fatalf("Open clip1: %v", err)
+	}
+	mock.MarkReady()
+
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		view.Video(c, player, view.VideoOpts{
+			Loading: func(c *ui.Ctx) {
+				ui.Text(c, "Loading...").TestID("reopen-loading")
+			},
+			Fallback: func(c *ui.Ctx) {
+				ui.Text(c, "Fallback").TestID("reopen-fallback")
+			},
+		}).Fill()
+	}, uitest.TestRootOpts{Width: 320, Height: 180})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	tv.StepFrame(0)
+	if _, ok := tv.FindByTestID("reopen-loading"); ok {
+		t.Fatal("should not show Loading once clip1 frame is presented")
+	}
+
+	// Reopening with a new async-loading clip must immediately release clip1's
+	// pinned texture and render the Loading slot instead of clip1's stale frame.
+	if err := player.Open("clip2.mp4"); err != nil {
+		t.Fatalf("Open clip2: %v", err)
+	}
+	drainRetire(tv)
+	tv.MustFindByTestID(t, "reopen-loading")
+	if inFlight := mock.InFlightFrames(); inFlight != 0 {
+		t.Fatalf("stale frame from clip1 remained pinned after reopen: inFlight=%d", inFlight)
+	}
+
+	// MarkReady for clip2 -> Loading disappears.
+	mock.MarkReady()
+	tv.StepFrame(16 * time.Millisecond)
+	if _, ok := tv.FindByTestID("reopen-loading"); ok {
+		t.Fatal("Loading should disappear after clip2 MarkReady")
+	}
+
+	// Concurrent Open + Close must not race or leave Err/State corrupted.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = player.Close()
+	}()
+	_ = player.Open("clip3.mp4")
+	<-done
+
+	if !player.Closed() {
+		t.Fatal("player should remain closed after concurrent Open+Close")
+	}
+	if st := player.State(); st != media.StateIdle {
+		t.Fatalf("State after Close = %v, want idle", st)
+	}
+	drainRetire(tv)
+	if mock.InFlightFrames() != 0 {
+		t.Fatalf("InFlightFrames after concurrent Open+Close = %d, want 0", mock.InFlightFrames())
+	}
+	tv.AssertNoDevWarnings(t)
+}
+
 func TestFormatClock(t *testing.T) {
 	t.Parallel()
 

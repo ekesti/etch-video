@@ -166,11 +166,20 @@ type gstBackend struct {
 	fpsLastTime     time.Time
 	fpsWindowCount  int
 	currentFPS      float64
+
+	// Dedicated async FIFO callback dispatcher so user callbacks (OnReady,
+	// OnState, OnEnded, OnError, OnFrame) can safely call Close() or Open(next)
+	// re-entrantly without deadlocking the bus goroutine or GStreamer streaming thread.
+	cbMu            sync.Mutex
+	cbCond          *sync.Cond
+	cbQueue         []func()
+	cbClosed        bool
+	frameEmitQueued bool
 }
 
 func newGSTBackend(lib *gstLib, opts media.Options, cb media.Callbacks) *gstBackend {
 	norm := opts.Normalize()
-	return &gstBackend{
+	b := &gstBackend{
 		lib:    lib,
 		opts:   norm,
 		cb:     cb,
@@ -180,6 +189,85 @@ func newGSTBackend(lib *gstLib, opts media.Options, cb media.Callbacks) *gstBack
 		loop:   norm.Loop,
 		rate:   norm.Rate,
 	}
+	b.cbCond = sync.NewCond(&b.cbMu)
+	go b.runCallbackLoop()
+	return b
+}
+
+func (b *gstBackend) runCallbackLoop() {
+	for {
+		b.cbMu.Lock()
+		for len(b.cbQueue) == 0 && !b.cbClosed {
+			b.cbCond.Wait()
+		}
+		if b.cbClosed {
+			b.cbQueue = nil
+			b.frameEmitQueued = false
+			b.cbMu.Unlock()
+			return
+		}
+		batch := b.cbQueue
+		b.cbQueue = nil
+		b.cbMu.Unlock()
+
+		for _, fn := range batch {
+			b.cbMu.Lock()
+			closed := b.cbClosed
+			b.cbMu.Unlock()
+			if closed {
+				return
+			}
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+}
+
+func (b *gstBackend) dispatchCallback(fn func()) {
+	if fn == nil {
+		return
+	}
+	b.cbMu.Lock()
+	if b.cbClosed {
+		b.cbMu.Unlock()
+		return
+	}
+	b.cbQueue = append(b.cbQueue, fn)
+	b.cbCond.Signal()
+	b.cbMu.Unlock()
+}
+
+func (b *gstBackend) dispatchFrame(cb media.Callbacks) {
+	if cb.OnFrame == nil {
+		return
+	}
+	b.cbMu.Lock()
+	if b.cbClosed || b.frameEmitQueued {
+		b.cbMu.Unlock()
+		return
+	}
+	b.frameEmitQueued = true
+	b.cbQueue = append(b.cbQueue, func() {
+		b.cbMu.Lock()
+		b.frameEmitQueued = false
+		closed := b.cbClosed
+		b.cbMu.Unlock()
+		if !closed {
+			cb.EmitFrame()
+		}
+	})
+	b.cbCond.Signal()
+	b.cbMu.Unlock()
+}
+
+func (b *gstBackend) stopCallbacks() {
+	b.cbMu.Lock()
+	b.cbClosed = true
+	b.cbQueue = nil
+	b.frameEmitQueued = false
+	b.cbCond.Broadcast()
+	b.cbMu.Unlock()
 }
 
 func (b *gstBackend) SetCallbacks(cb media.Callbacks) {
@@ -246,7 +334,7 @@ func (b *gstBackend) Open(src media.Source) error {
 	b.state = media.StateLoading
 	b.mu.Unlock()
 
-	cb.EmitState(media.StateLoading)
+	b.dispatchCallback(func() { cb.EmitState(media.StateLoading) })
 
 	sess, err := b.createSession(uri, vol, muted, allowDMA)
 	if err != nil {
@@ -294,8 +382,10 @@ func (b *gstBackend) failOpen(src media.Source, err error) {
 	cb := b.cb
 	b.mu.Unlock()
 
-	cb.EmitState(media.StateError)
-	cb.EmitError(err)
+	b.dispatchCallback(func() {
+		cb.EmitState(media.StateError)
+		cb.EmitError(err)
+	})
 }
 
 func (b *gstBackend) createSession(uri string, volume float64, muted, allowDMA bool) (*gstSession, error) {
@@ -468,7 +558,7 @@ func (s *gstSession) onSample(sample uintptr) {
 		ReleaseDesc(&oldPending)
 	}
 	b.framesPresented.Add(1)
-	cb.EmitFrame()
+	b.dispatchFrame(cb)
 }
 
 func (s *gstSession) runBusLoop() {
@@ -560,8 +650,10 @@ func (b *gstBackend) handlePipelineError(s *gstSession, err error) {
 	b.mu.Unlock()
 
 	wrapped := &media.Error{Op: "decode", Source: src, Err: fmt.Errorf("%w: %v", media.ErrDecode, err)}
-	cb.EmitState(media.StateError)
-	cb.EmitError(wrapped)
+	b.dispatchCallback(func() {
+		cb.EmitState(media.StateError)
+		cb.EmitError(wrapped)
+	})
 }
 
 func (b *gstBackend) handleEOS(s *gstSession) {
@@ -600,8 +692,10 @@ func (b *gstBackend) handleEOS(s *gstSession) {
 		return
 	}
 
-	cb.EmitState(media.StateEnded)
-	cb.EmitEnded()
+	b.dispatchCallback(func() {
+		cb.EmitState(media.StateEnded)
+		cb.EmitEnded()
+	})
 }
 
 func (b *gstBackend) handleAsyncDone(s *gstSession) {
@@ -663,8 +757,10 @@ func (b *gstBackend) maybeMarkReady(s *gstSession) {
 		gstElementSetState(s.pipeline, gstStatePlaying)
 	}
 
-	cb.EmitReady(meta)
-	cb.EmitState(nextState)
+	b.dispatchCallback(func() {
+		cb.EmitReady(meta)
+		cb.EmitState(nextState)
+	})
 }
 
 func (b *gstBackend) refreshDuration(s *gstSession) {
@@ -839,7 +935,7 @@ func (b *gstBackend) Play() error {
 	if stateErr != nil {
 		return stateErr
 	}
-	cb.EmitState(media.StatePlaying)
+	b.dispatchCallback(func() { cb.EmitState(media.StatePlaying) })
 	return nil
 }
 
@@ -874,7 +970,7 @@ func (b *gstBackend) Pause() error {
 	if stateErr != nil {
 		return stateErr
 	}
-	cb.EmitState(media.StatePaused)
+	b.dispatchCallback(func() { cb.EmitState(media.StatePaused) })
 	return nil
 }
 
@@ -932,7 +1028,7 @@ func (b *gstBackend) Seek(pos time.Duration) error {
 		return &media.Error{Op: "seek", Err: media.ErrDecode}
 	}
 	if wasEnded {
-		cb.EmitState(media.StatePaused)
+		b.dispatchCallback(func() { cb.EmitState(media.StatePaused) })
 	}
 	return nil
 }
@@ -1180,6 +1276,10 @@ func (b *gstBackend) Close() error {
 	b.session = nil
 	pending, hadPending := b.takePendingLocked()
 	b.mu.Unlock()
+
+	// Stop pending async callbacks without waiting on the callback goroutine,
+	// since Close() itself may be invoked re-entrantly from inside a callback.
+	b.stopCallbacks()
 
 	if hadPending {
 		ReleaseDesc(&pending)

@@ -113,6 +113,12 @@ func extractSampleDescriptor(lib *gstLib, sample uintptr, allowDMABuf bool) (gpu
 			gstMiniObjectUnref(sample)
 			return gpu.ExternalTextureDesc{}, gstFrameMeta{}, false
 		}
+		// In GStreamer, non-DMA_DRM memory:DMABuf caps (format={NV12,I420,BGRA,RGBA})
+		// always represent linear memory (DRM_FORMAT_MOD_LINEAR == 0); tiled/vendor
+		// modifiers use format=DMA_DRM. Setting HasDRMModifier=true ensures Vulkan
+		// honors GstVideoMeta strides and non-4K-aligned plane offsets.
+		hasExplicitMod = true
+		drmModifier = 0
 	}
 
 	w := int(vinfo.width)

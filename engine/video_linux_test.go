@@ -204,6 +204,9 @@ func TestLinuxDMABufExtractionAndZeroFDLeak(t *testing.T) {
 		if desc.HasPlaneFDs || desc.FD < 0 || desc.PlaneCount != 2 {
 			t.Fatalf("unexpected FD layout: HasPlaneFDs=%v FD=%d PlaneCount=%d", desc.HasPlaneFDs, desc.FD, desc.PlaneCount)
 		}
+		if !desc.HasDRMModifier || desc.DRMModifier != 0 {
+			t.Fatalf("expected explicit linear modifier (HasDRMModifier=true, DRMModifier=0), got has=%v mod=%#x", desc.HasDRMModifier, desc.DRMModifier)
+		}
 		if desc.Strides[0] != yStride || desc.Strides[1] != uvStride || desc.Offsets[0] != 0 || desc.Offsets[1] != uvOff {
 			t.Fatalf("unexpected strides/offsets: strides=%v offsets=%v", desc.Strides, desc.Offsets)
 		}
@@ -252,6 +255,9 @@ func TestLinuxDMABufExtractionAndZeroFDLeak(t *testing.T) {
 		}
 		if desc.Offsets[0] != 0 || desc.Offsets[1] != 0 {
 			t.Fatalf("expected per-plane offsets [0,0], got %v", desc.Offsets)
+		}
+		if !desc.HasDRMModifier || desc.DRMModifier != 0 {
+			t.Fatalf("expected explicit linear modifier on per-plane NV12, got has=%v mod=%#x", desc.HasDRMModifier, desc.DRMModifier)
 		}
 		desc.OnRelease()
 		desc.OnRelease()
@@ -310,8 +316,8 @@ func TestLinuxDMABufExtractionAndZeroFDLeak(t *testing.T) {
 		if !ok {
 			t.Fatal("extractSampleDescriptor failed for I420 DMA-BUF")
 		}
-		if desc.Format != gpu.TexFormatI420 || desc.PlaneCount != 3 || desc.Range != gpu.YCbCrRangeFull {
-			t.Fatalf("unexpected I420 desc: fmt=%v planes=%d range=%v", desc.Format, desc.PlaneCount, desc.Range)
+		if desc.Format != gpu.TexFormatI420 || desc.PlaneCount != 3 || desc.Range != gpu.YCbCrRangeFull || !desc.HasDRMModifier || desc.DRMModifier != 0 {
+			t.Fatalf("unexpected I420 desc: fmt=%v planes=%d range=%v hasMod=%v mod=%#x", desc.Format, desc.PlaneCount, desc.Range, desc.HasDRMModifier, desc.DRMModifier)
 		}
 		desc.OnRelease()
 	})
@@ -340,8 +346,8 @@ func TestLinuxDMABufExtractionAndZeroFDLeak(t *testing.T) {
 		if !ok {
 			t.Fatal("extractSampleDescriptor failed for BGRA DMA-BUF")
 		}
-		if desc.Format != gpu.TexFormatBGRA8Premul || desc.PlaneCount != 1 {
-			t.Fatalf("unexpected BGRA desc: fmt=%v planes=%d", desc.Format, desc.PlaneCount)
+		if desc.Format != gpu.TexFormatBGRA8Premul || desc.PlaneCount != 1 || !desc.HasDRMModifier || desc.DRMModifier != 0 {
+			t.Fatalf("unexpected BGRA desc: fmt=%v planes=%d hasMod=%v mod=%#x", desc.Format, desc.PlaneCount, desc.HasDRMModifier, desc.DRMModifier)
 		}
 		desc.OnRelease()
 	})
@@ -922,6 +928,79 @@ func TestLinuxGStreamerLivePlayback(t *testing.T) {
 			t.Fatalf("Close under contention: %v", err)
 		}
 		wg.Wait()
+	})
+
+	// 3e. Re-entrant callbacks: OnEnded -> Open(next) -> OnEnded -> Close(), and OnFrame -> Close().
+	t.Run("ReentrantCallbacksNoDeadlock", func(t *testing.T) {
+		var b Backend
+		var endedNum atomic.Int32
+		doneCh := make(chan error, 1)
+
+		var err error
+		b, err = New(media.Options{AutoPlay: true, Muted: true}, media.Callbacks{
+			OnFrame: func() {
+				if d, ok := b.NextFrame(); ok {
+					ReleaseDesc(&d)
+				}
+			},
+			OnEnded: func() {
+				n := endedNum.Add(1)
+				if n == 1 {
+					if openErr := b.Open(media.FromFile(shortPath)); openErr != nil {
+						doneCh <- fmt.Errorf("re-entrant Open from OnEnded: %w", openErr)
+					}
+					return
+				}
+				doneCh <- b.Close()
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer b.Close()
+
+		if err := b.Open(media.FromFile(shortPath)); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				t.Fatalf("OnEnded re-entrant Open/Close failed: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("deadlock or timeout on re-entrant OnEnded Open/Close (endedNum=%d state=%v)", endedNum.Load(), b.State())
+		}
+
+		// Verify OnFrame -> Close() never deadlocks GStreamer's streaming thread.
+		var b2 Backend
+		frameClosed := make(chan error, 1)
+		var closeOnce sync.Once
+		b2, err = New(media.Options{AutoPlay: false, Muted: true}, media.Callbacks{
+			OnFrame: func() {
+				if d, ok := b2.NextFrame(); ok {
+					ReleaseDesc(&d)
+				}
+				closeOnce.Do(func() {
+					frameClosed <- b2.Close()
+				})
+			},
+		})
+		if err != nil {
+			t.Fatalf("New b2: %v", err)
+		}
+		defer b2.Close()
+
+		if err := b2.Open(media.FromFile(shortPath)); err != nil {
+			t.Fatalf("Open b2: %v", err)
+		}
+		select {
+		case err := <-frameClosed:
+			if err != nil {
+				t.Fatalf("re-entrant Close from OnFrame failed: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("deadlock or timeout calling Close() from OnFrame")
+		}
 	})
 
 	// 4. Error handling: missing file and corrupt file.

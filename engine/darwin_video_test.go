@@ -701,3 +701,122 @@ func TestDarwinErrorsAndRapidChurnNoLeaks(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDarwinReentrantCallbacksOpenNextAndClose(t *testing.T) {
+	clip1 := darwinGenerateTestMP4(t, 160, 120, 30, 12, 0) // 0.4s
+	clip2 := darwinGenerateTestMP4(t, 240, 160, 30, 12, 0) // 0.4s
+
+	// 1. Re-entrant OnEnded -> Open(clip2) -> OnEnded -> Close() MUST NOT deadlock!
+	var (
+		be         Backend
+		endedCount atomic.Int32
+		clip2Ready = make(chan media.Metadata, 1)
+		closedDone = make(chan error, 1)
+		errCh      = make(chan error, 4)
+	)
+
+	var err error
+	be, err = New(media.Options{AutoPlay: true, Muted: true, Rate: 2.0}, media.Callbacks{
+		OnReady: func(m media.Metadata) {
+			if m.Width == 240 && m.Height == 160 {
+				select {
+				case clip2Ready <- m:
+				default:
+				}
+			}
+		},
+		OnFrame: func() {
+			if d, ok := be.NextFrame(); ok {
+				d.OnRelease()
+			}
+		},
+		OnEnded: func() {
+			n := endedCount.Add(1)
+			if n == 1 {
+				// Re-entrantly open the next clip directly inside OnEnded.
+				if oerr := be.Open(media.FromFile(clip2)); oerr != nil {
+					errCh <- oerr
+				}
+				return
+			}
+			// Re-entrantly Close directly inside OnEnded.
+			closedDone <- be.Close()
+		},
+		OnError: func(e error) {
+			select {
+			case errCh <- e:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	db := be.(*darwinBackend)
+	defer be.Close()
+
+	if err := be.Open(media.FromFile(clip1)); err != nil {
+		t.Fatalf("Open(clip1): %v", err)
+	}
+
+	select {
+	case meta2 := <-clip2Ready:
+		if meta2.Width != 240 || meta2.Height != 160 {
+			t.Fatalf("clip2 metadata = %+v, want 240x160", meta2)
+		}
+	case e := <-errCh:
+		t.Fatalf("unexpected error before clip2 ready: %v", e)
+	case <-time.After(6 * time.Second):
+		t.Fatalf("timed out waiting for clip2 OnReady after re-entrant OnEnded->Open (ended=%d state=%v)", endedCount.Load(), be.State())
+	}
+
+	select {
+	case cerr := <-closedDone:
+		if cerr != nil {
+			t.Fatalf("re-entrant Close inside OnEnded returned error: %v", cerr)
+		}
+	case e := <-errCh:
+		t.Fatalf("unexpected error during clip2 playback: %v", e)
+	case <-time.After(6 * time.Second):
+		t.Fatalf("timed out waiting for re-entrant OnEnded->Close (ended=%d state=%v)", endedCount.Load(), be.State())
+	}
+
+	if leaked := db.ActivePixelBuffers(); leaked != 0 {
+		t.Fatalf("leaked %d CVPixelBuffers after re-entrant OnEnded->Open->Close", leaked)
+	}
+
+	// 2. Re-entrant OnFrame -> Close() MUST NOT deadlock and leaks 0 CVPixelBuffers.
+	frameClosed := make(chan error, 1)
+	var be2 Backend
+	be2, err = New(media.Options{AutoPlay: false, Muted: true}, media.Callbacks{
+		OnFrame: func() {
+			if d, ok := be2.NextFrame(); ok {
+				d.OnRelease()
+			}
+			select {
+			case frameClosed <- be2.Close():
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(be2): %v", err)
+	}
+	db2 := be2.(*darwinBackend)
+	defer be2.Close()
+
+	if err := be2.Open(media.FromFile(clip1)); err != nil {
+		t.Fatalf("Open(be2): %v", err)
+	}
+	select {
+	case cerr := <-frameClosed:
+		if cerr != nil {
+			t.Fatalf("re-entrant Close inside OnFrame returned error: %v", cerr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for re-entrant OnFrame->Close (state=%v)", be2.State())
+	}
+	if leaked := db2.ActivePixelBuffers(); leaked != 0 {
+		t.Fatalf("leaked %d CVPixelBuffers after re-entrant OnFrame->Close", leaked)
+	}
+}

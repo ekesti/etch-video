@@ -101,6 +101,14 @@ type darwinBackend struct {
 	wakeCh   chan struct{}
 	stopCh   chan struct{}
 	pumpDone chan struct{}
+
+	// Dedicated async FIFO callback dispatcher so re-entrant calls to Close()
+	// or Open(next) from OnEnded/OnError/OnReady/OnFrame never deadlock.
+	cbMu          sync.Mutex
+	cbCond        *sync.Cond
+	cbQueue       []func()
+	cbFrameQueued bool
+	cbClosed      bool
 }
 
 func newDarwinBackend(opts media.Options, cb media.Callbacks) (Backend, error) {
@@ -121,8 +129,113 @@ func newDarwinBackend(opts media.Options, cb media.Callbacks) (Backend, error) {
 		stopCh:     make(chan struct{}),
 		pumpDone:   make(chan struct{}),
 	}
+	b.cbCond = sync.NewCond(&b.cbMu)
+	go b.cbDispatchLoop()
 	go b.framePumpLoop()
 	return b, nil
+}
+
+func (b *darwinBackend) cbDispatchLoop() {
+	for {
+		b.cbMu.Lock()
+		for len(b.cbQueue) == 0 && !b.cbClosed {
+			b.cbCond.Wait()
+		}
+		if b.cbClosed {
+			b.cbQueue = nil
+			b.cbFrameQueued = false
+			b.cbMu.Unlock()
+			return
+		}
+		fn := b.cbQueue[0]
+		b.cbQueue[0] = nil
+		b.cbQueue = b.cbQueue[1:]
+		if len(b.cbQueue) == 0 {
+			b.cbQueue = b.cbQueue[:0]
+		}
+		b.cbMu.Unlock()
+
+		fn()
+	}
+}
+
+func (b *darwinBackend) enqueueCB(fn func()) {
+	if fn == nil {
+		return
+	}
+	b.cbMu.Lock()
+	if b.cbClosed {
+		b.cbMu.Unlock()
+		return
+	}
+	b.cbQueue = append(b.cbQueue, fn)
+	b.cbCond.Signal()
+	b.cbMu.Unlock()
+}
+
+func (b *darwinBackend) emitReady(meta media.Metadata) {
+	cb := b.cb
+	if cb.OnReady == nil {
+		return
+	}
+	b.enqueueCB(func() { cb.EmitReady(meta) })
+}
+
+func (b *darwinBackend) emitState(st media.State) {
+	cb := b.cb
+	if cb.OnState == nil {
+		return
+	}
+	b.enqueueCB(func() { cb.EmitState(st) })
+}
+
+func (b *darwinBackend) emitEnded() {
+	cb := b.cb
+	if cb.OnEnded == nil {
+		return
+	}
+	b.enqueueCB(func() { cb.EmitEnded() })
+}
+
+func (b *darwinBackend) emitError(err error) {
+	cb := b.cb
+	if cb.OnError == nil || err == nil {
+		return
+	}
+	b.enqueueCB(func() { cb.EmitError(err) })
+}
+
+func (b *darwinBackend) emitFrame() {
+	cb := b.cb
+	if cb.OnFrame == nil {
+		return
+	}
+	b.cbMu.Lock()
+	if b.cbClosed || b.cbFrameQueued {
+		b.cbMu.Unlock()
+		return
+	}
+	b.cbFrameQueued = true
+	b.cbQueue = append(b.cbQueue, func() {
+		b.cbMu.Lock()
+		b.cbFrameQueued = false
+		closed := b.cbClosed
+		b.cbMu.Unlock()
+		if !closed {
+			cb.EmitFrame()
+		}
+	})
+	b.cbCond.Signal()
+	b.cbMu.Unlock()
+}
+
+func (b *darwinBackend) stopCallbacks() {
+	b.cbMu.Lock()
+	b.cbClosed = true
+	b.cbQueue = nil
+	b.cbFrameQueued = false
+	b.cbCond.Broadcast()
+	b.cbMu.Unlock()
 }
 
 // ActivePixelBuffers returns the count of CVPixelBufferRefs currently retained
@@ -156,7 +269,6 @@ func (b *darwinBackend) Open(src media.Source) error {
 		b.mu.Unlock()
 		return media.ErrClosed
 	}
-	cb := b.cb
 	b.mu.Unlock()
 
 	// Validate local files up front so missing paths fail immediately and clearly.
@@ -331,7 +443,7 @@ func (b *darwinBackend) Open(src media.Source) error {
 	curState := b.state
 	b.mu.Unlock()
 	if curState == media.StateLoading {
-		cb.EmitState(media.StateLoading)
+		b.emitState(media.StateLoading)
 	}
 	b.wakePump()
 	return nil
@@ -348,12 +460,11 @@ func (b *darwinBackend) failOpen(src media.Source, err error) {
 	b.src = src
 	b.lastErr = err
 	b.state = media.StateError
-	cb := b.cb
 	b.mu.Unlock()
 
 	ReleaseDesc(oldPending)
-	cb.EmitState(media.StateError)
-	cb.EmitError(err)
+	b.emitState(media.StateError)
+	b.emitError(err)
 }
 
 // detachItemLocked releases the active AVPlayer/AVPlayerItem/AVPlayerItemVideoOutput
@@ -457,10 +568,9 @@ func (b *darwinBackend) processItemStatus(gen uint64, item darwinID, status int)
 			err := &media.Error{Op: "decode", Source: b.src.String(), Err: fmt.Errorf("%w: no playable video or audio tracks", media.ErrDecode)}
 			b.lastErr = err
 			b.state = media.StateError
-			cb := b.cb
 			b.mu.Unlock()
-			cb.EmitState(media.StateError)
-			cb.EmitError(err)
+			b.emitState(media.StateError)
+			b.emitError(err)
 			return
 		}
 		b.meta = meta
@@ -478,7 +588,6 @@ func (b *darwinBackend) processItemStatus(gen uint64, item darwinID, status int)
 		}
 		player := b.player
 		rate := float32(b.rate)
-		cb := b.cb
 		if startPlay && player != 0 {
 			darwinWithPool(func() {
 				darwinRetain(player)
@@ -495,8 +604,8 @@ func (b *darwinBackend) processItemStatus(gen uint64, item darwinID, status int)
 			})
 		}
 
-		cb.EmitReady(meta)
-		cb.EmitState(nextState)
+		b.emitReady(meta)
+		b.emitState(nextState)
 		b.wakePump()
 
 	case darwinAVPlayerItemStatusFailed:
@@ -516,11 +625,10 @@ func (b *darwinBackend) processItemStatus(gen uint64, item darwinID, status int)
 		goErr := &media.Error{Op: "decode", Source: b.src.String(), Err: fmt.Errorf("%w: %s", media.ErrDecode, desc)}
 		b.lastErr = goErr
 		b.state = media.StateError
-		cb := b.cb
 		b.mu.Unlock()
 
-		cb.EmitState(media.StateError)
-		cb.EmitError(goErr)
+		b.emitState(media.StateError)
+		b.emitError(goErr)
 	}
 }
 
@@ -598,7 +706,6 @@ func (b *darwinBackend) handleEndOfItem(gen uint64, item darwinID) {
 		return
 	}
 	loop := b.loop
-	cb := b.cb
 
 	if loop {
 		b.pos = 0
@@ -663,8 +770,8 @@ func (b *darwinBackend) handleEndOfItem(gen uint64, item darwinID) {
 	b.state = media.StateEnded
 	b.mu.Unlock()
 
-	cb.EmitState(media.StateEnded)
-	cb.EmitEnded()
+	b.emitState(media.StateEnded)
+	b.emitEnded()
 }
 
 func (b *darwinBackend) handleFailedToPlayToEnd(notif darwinID) {
@@ -692,11 +799,10 @@ func (b *darwinBackend) handleFailedToPlayToEnd(notif darwinID) {
 	goErr := &media.Error{Op: "decode", Source: b.src.String(), Err: fmt.Errorf("%w: %s", media.ErrDecode, desc)}
 	b.lastErr = goErr
 	b.state = media.StateError
-	cb := b.cb
 	b.mu.Unlock()
 
-	cb.EmitState(media.StateError)
-	cb.EmitError(goErr)
+	b.emitState(media.StateError)
+	b.emitError(goErr)
 }
 
 func (b *darwinBackend) Play() error {
@@ -726,7 +832,6 @@ func (b *darwinBackend) Play() error {
 	player := b.player
 	item := b.item
 	rate := float32(b.rate)
-	cb := b.cb
 	darwinWithPool(func() {
 		darwinRetain(player)
 		darwinRetain(item)
@@ -748,7 +853,7 @@ func (b *darwinBackend) Play() error {
 		})
 	}
 	b.wakePump()
-	cb.EmitState(media.StatePlaying)
+	b.emitState(media.StatePlaying)
 	return nil
 }
 
@@ -768,7 +873,6 @@ func (b *darwinBackend) Pause() error {
 	}
 	player := b.player
 	b.state = media.StatePaused
-	cb := b.cb
 	darwinWithPool(func() {
 		darwinRetain(player)
 	})
@@ -791,7 +895,7 @@ func (b *darwinBackend) Pause() error {
 		}
 	}
 	b.wakePump()
-	cb.EmitState(media.StatePaused)
+	b.emitState(media.StatePaused)
 	return nil
 }
 
@@ -828,7 +932,6 @@ func (b *darwinBackend) Seek(pos time.Duration) error {
 		stateChanged = true
 	}
 	item := b.item
-	cb := b.cb
 	darwinWithPool(func() {
 		darwinRetain(item)
 	})
@@ -859,7 +962,7 @@ func (b *darwinBackend) Seek(pos time.Duration) error {
 
 	b.wakePump()
 	if stateChanged {
-		cb.EmitState(media.StatePaused)
+		b.emitState(media.StatePaused)
 	}
 	return nil
 }
@@ -1098,6 +1201,10 @@ func (b *darwinBackend) Close() error {
 	close(b.stopCh)
 	b.mu.Unlock()
 
+	// Stop dispatching any queued callbacks without waiting on an in-flight
+	// callback (so Close() invoked from inside a callback never deadlocks).
+	b.stopCallbacks()
+
 	// Wait for the frame pump goroutine to exit before releasing ObjC handles.
 	<-b.pumpDone
 
@@ -1275,14 +1382,13 @@ func (b *darwinBackend) pumpOneFrame() {
 	}
 	dcopy := desc
 	b.pending = &dcopy
-	cb := b.cb
 	b.mu.Unlock()
 	b.pullMu.Unlock()
 
 	if old != nil {
 		ReleaseDesc(old)
 	}
-	cb.EmitFrame()
+	b.emitFrame()
 }
 
 // pullFrameLocked queries AVPlayerItemVideoOutput for a new CVPixelBuffer and wraps

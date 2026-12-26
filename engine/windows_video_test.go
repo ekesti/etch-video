@@ -868,5 +868,150 @@ func TestWindowsEdgeCases(t *testing.T) {
 		wg.Wait()
 	})
 
+	// 5. Re-opening a missing file while another video is playing must stop prior playback and stay in StateError.
+	t.Run("reopen-missing-stops-prior", func(t *testing.T) {
+		mp4 := generateTestColorBarsMP4(t)
+		frameCh := make(chan struct{}, 16)
+		be, err := New(media.Options{AutoPlay: true, Loop: true, Muted: true}, media.Callbacks{
+			OnFrame: func() {
+				select {
+				case frameCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = be.Close() }()
+		if err := be.Open(media.FromFile(mp4)); err != nil {
+			t.Fatalf("Open valid mp4: %v", err)
+		}
+		// Wait for at least one active frame from the first file.
+		deadline := time.Now().Add(5 * time.Second)
+		gotFirst := false
+		for !gotFirst {
+			if d, ok := be.NextFrame(); ok {
+				ReleaseDesc(&d)
+				gotFirst = true
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timeout waiting for initial frame before reopen (state=%s)", be.State())
+			}
+			select {
+			case <-frameCh:
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+
+		// Reopen a missing path -> must fail, stop prior playback, and remain in StateError.
+		if err := be.Open(media.FromFile(filepath.Join(t.TempDir(), "missing-reopen.mp4"))); err == nil {
+			t.Fatal("expected error reopening missing file")
+		}
+		if be.State() != media.StateError {
+			t.Fatalf("State immediately after failed reopen = %s, want error", be.State())
+		}
+		time.Sleep(250 * time.Millisecond)
+		if be.State() != media.StateError {
+			t.Fatalf("State 250ms after failed reopen = %s, want error (stale events overwrote error!)", be.State())
+		}
+		if d, ok := be.NextFrame(); ok {
+			ReleaseDesc(&d)
+			t.Fatal("received stale video frame after failed reopen")
+		}
+	})
+
+	// 6. Holding all 3 zero-copy ring slots in flight must drop under backpressure WITHOUT downgrading to CPU staging.
+	t.Run("ring-backpressure-stays-zero-copy", func(t *testing.T) {
+		if !Probe().ZeroCopy {
+			t.Skip("zero-copy unavailable on host")
+		}
+		mp4 := generateTestColorBarsMP4(t)
+		frameCh := make(chan struct{}, 32)
+		be, err := New(media.Options{AutoPlay: true, Loop: true, Muted: true, HardwareDecode: media.HardwareDecodeAuto}, media.Callbacks{
+			OnFrame: func() {
+				select {
+				case frameCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = be.Close() }()
+		if err := be.Open(media.FromFile(mp4)); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		var held []gpu.ExternalTextureDesc
+		defer func() {
+			for i := range held {
+				ReleaseDesc(&held[i])
+			}
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for len(held) < winRingSlots {
+			if d, ok := be.NextFrame(); ok {
+				if d.Kind != gpu.ExternalHandleDXGIShared {
+					ReleaseDesc(&d)
+					t.Fatalf("slot %d frame kind = %s, want dxgi_shared", len(held), d.Kind)
+				}
+				held = append(held, d)
+				continue
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timeout collecting %d held frames (got %d)", winRingSlots, len(held))
+			}
+			select {
+			case <-frameCh:
+			case <-time.After(15 * time.Millisecond):
+			}
+		}
+
+		// Let playback tick while all 3 slots are held -> must drop frames, NOT fall back to software_buffer.
+		time.Sleep(250 * time.Millisecond)
+		if d, ok := be.NextFrame(); ok {
+			kind := d.Kind
+			ReleaseDesc(&d)
+			t.Fatalf("unexpected frame delivered while all %d slots held (kind=%s)", winRingSlots, kind)
+		}
+		st := be.Stats()
+		t.Logf("Backpressure stats while 3 slots held: %+v", st)
+		if !st.ZeroCopy || st.HandleKind != gpu.ExternalHandleDXGIShared.String() {
+			t.Fatalf("ring backpressure downgraded zero-copy: %+v", st)
+		}
+		if st.FramesDropped == 0 {
+			t.Fatalf("expected FramesDropped > 0 under backpressure, got %+v", st)
+		}
+
+		// Release all held slots -> zero-copy DXGIShared frames must resume cleanly.
+		for i := range held {
+			ReleaseDesc(&held[i])
+		}
+		held = nil
+
+		resumeDeadline := time.Now().Add(3 * time.Second)
+		for {
+			if d, ok := be.NextFrame(); ok {
+				kind := d.Kind
+				ReleaseDesc(&d)
+				if kind != gpu.ExternalHandleDXGIShared {
+					t.Fatalf("resumed frame kind = %s, want dxgi_shared", kind)
+				}
+				break
+			}
+			if time.Now().After(resumeDeadline) {
+				t.Fatalf("timeout waiting for resumed zero-copy frame (stats=%+v)", be.Stats())
+			}
+			select {
+			case <-frameCh:
+			case <-time.After(15 * time.Millisecond):
+			}
+		}
+	})
+
 	assertZeroWindowsLeaks(t, baseN, baseS, baseF, baseH)
 }

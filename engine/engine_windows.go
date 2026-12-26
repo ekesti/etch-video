@@ -947,40 +947,16 @@ func (b *windowsBackend) Open(src media.Source) error {
 		return err
 	}
 
-	target := ""
-	if p := strings.TrimSpace(src.Path); p != "" {
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			merr := &media.Error{Op: "open", Source: p, Err: fmt.Errorf("%w: %v", media.ErrInvalidSource, err)}
-			b.setError(merr)
-			return merr
-		}
-		info, err := os.Stat(abs)
-		if err != nil {
-			merr := &media.Error{Op: "open", Source: p, Err: err}
-			b.setError(merr)
-			return merr
-		}
-		if info.IsDir() {
-			merr := &media.Error{Op: "open", Source: p, Err: fmt.Errorf("%w: path is a directory", media.ErrInvalidSource)}
-			b.setError(merr)
-			return merr
-		}
-		target = abs
-	} else {
-		target = strings.TrimSpace(src.URL)
-	}
-
 	return b.doActor(func() error {
-		return b.openLocked(target)
+		return b.openSourceLocked(src)
 	})
 }
 
-func (b *windowsBackend) openLocked(target string) error {
-	if b.mfEngine == 0 {
-		return media.ErrClosed
+func (b *windowsBackend) stopActiveSourceLocked() {
+	if b.mfEngine != 0 {
+		_ = mfEnginePause(b.mfEngine)
+		_ = mfEngineSetSource(b.mfEngine, 0)
 	}
-	_ = mfEnginePause(b.mfEngine)
 	b.clearPendingFrame()
 	if b.ring != nil {
 		b.ring.close()
@@ -990,22 +966,72 @@ func (b *windowsBackend) openLocked(target string) error {
 		b.staging.close()
 		b.staging = nil
 	}
-
-	b.currentSource = target
 	b.lastPTS = math.MinInt64
-	b.wantFrame = true
-	b.forceTransfer = true
+	b.wantFrame = false
+	b.forceTransfer = false
 	b.loadStarted = false
 	b.seeking = false
 	b.metadataReady = false
+	b.graceUntil = time.Time{}
+
+	// Drain any stale events queued from the previous source.
+	for {
+		select {
+		case <-b.evtCh:
+		default:
+			goto drained
+		}
+	}
+drained:
+	b.stateMu.Lock()
+	b.hasSource = false
+	b.meta = media.Metadata{}
+	b.duration = 0
+	b.position = 0
+	b.stateMu.Unlock()
+}
+
+func (b *windowsBackend) openSourceLocked(src media.Source) error {
+	if b.mfEngine == 0 {
+		return media.ErrClosed
+	}
+	b.stopActiveSourceLocked()
+
+	target := ""
+	if p := strings.TrimSpace(src.Path); p != "" {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			b.currentSource = p
+			merr := &media.Error{Op: "open", Source: p, Err: fmt.Errorf("%w: %v", media.ErrInvalidSource, err)}
+			b.setError(merr)
+			return merr
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			b.currentSource = p
+			merr := &media.Error{Op: "open", Source: p, Err: err}
+			b.setError(merr)
+			return merr
+		}
+		if info.IsDir() {
+			b.currentSource = p
+			merr := &media.Error{Op: "open", Source: p, Err: fmt.Errorf("%w: path is a directory", media.ErrInvalidSource)}
+			b.setError(merr)
+			return merr
+		}
+		target = abs
+	} else {
+		target = strings.TrimSpace(src.URL)
+	}
+
+	b.currentSource = target
+	b.wantFrame = true
+	b.forceTransfer = true
 	b.graceUntil = time.Now().Add(winOpenGraceWindow)
 
 	b.stateMu.Lock()
 	b.hasSource = true
 	b.state = media.StateLoading
-	b.meta = media.Metadata{}
-	b.duration = 0
-	b.position = 0
 	b.stateMu.Unlock()
 	b.emitState(media.StateLoading)
 
@@ -1013,6 +1039,7 @@ func (b *windowsBackend) openLocked(target string) error {
 
 	bstr := sysAllocString(target)
 	if bstr == 0 {
+		b.stopActiveSourceLocked()
 		merr := &media.Error{Op: "open", Source: target, Err: errors.New("SysAllocString failed")}
 		b.setError(merr)
 		return merr
@@ -1020,6 +1047,7 @@ func (b *windowsBackend) openLocked(target string) error {
 	defer sysFreeString(bstr)
 
 	if hr := mfEngineSetSource(b.mfEngine, bstr); hrFailed(hr) {
+		b.stopActiveSourceLocked()
 		merr := &media.Error{Op: "open", Source: target, Err: hrError("IMFMediaEngine::SetSource", hr)}
 		b.setError(merr)
 		return merr
@@ -1390,6 +1418,13 @@ func (b *windowsBackend) handleMFEventLocked(evt mfEventMsg) {
 	if b.mfEngine == 0 {
 		return
 	}
+	b.stateMu.RLock()
+	hasSrc := b.hasSource
+	curState := b.state
+	b.stateMu.RUnlock()
+	if !hasSrc || curState == media.StateError || curState == media.StateIdle {
+		return
+	}
 	switch evt.event {
 	case mfEventLoadStart:
 		b.loadStarted = true
@@ -1574,10 +1609,14 @@ func (b *windowsBackend) tickLocked() {
 		return
 	}
 	b.stateMu.RLock()
+	hasSrc := b.hasSource
 	st := b.state
 	hasVideo := b.meta.HasVideo
 	b.stateMu.RUnlock()
 
+	if !hasSrc || st == media.StateError || st == media.StateIdle {
+		return
+	}
 	if st == media.StateLoading {
 		b.checkPendingErrorLocked()
 	}
@@ -1635,7 +1674,16 @@ func (b *windowsBackend) tryDeliverFrameLocked() {
 		ok   bool
 	)
 	if b.useZeroCopy && b.sharedFence != nil && b.d3dCtx4 != 0 {
-		desc, ok = b.transferZeroCopyLocked(width, height)
+		var status winTransferStatus
+		desc, status = b.transferZeroCopyLocked(width, height)
+		switch status {
+		case winTransferOK:
+			ok = true
+		case winTransferDropped:
+			// All zero-copy ring slots are currently in flight (backpressure).
+			// Drop this tick without downgrading to CPU staging.
+			return
+		}
 	}
 	if !ok && b.opts.HardwareDecode != media.HardwareDecodeRequired {
 		desc, ok = b.transferStagingLocked(width, height)
@@ -1713,13 +1761,21 @@ func (b *windowsBackend) ensureRingLocked(w, h int) error {
 	return nil
 }
 
-func (b *windowsBackend) transferZeroCopyLocked(w, h int) (gpu.ExternalTextureDesc, bool) {
+type winTransferStatus uint8
+
+const (
+	winTransferFallback winTransferStatus = iota
+	winTransferOK
+	winTransferDropped
+)
+
+func (b *windowsBackend) transferZeroCopyLocked(w, h int) (gpu.ExternalTextureDesc, winTransferStatus) {
 	if err := b.ensureRingLocked(w, h); err != nil {
 		// Shared texture allocation failed; downgrade to staging fallback if allowed.
 		if b.opts.HardwareDecode != media.HardwareDecodeRequired {
 			b.useZeroCopy = false
 		}
-		return gpu.ExternalTextureDesc{}, false
+		return gpu.ExternalTextureDesc{}, winTransferFallback
 	}
 
 	slot, slotIdx := b.ring.acquireSlot()
@@ -1727,7 +1783,7 @@ func (b *windowsBackend) transferZeroCopyLocked(w, h int) (gpu.ExternalTextureDe
 		b.stateMu.Lock()
 		b.framesDropped++
 		b.stateMu.Unlock()
-		return gpu.ExternalTextureDesc{}, false
+		return gpu.ExternalTextureDesc{}, winTransferDropped
 	}
 
 	srcRect := mfVideoNormalizedRect{Left: 0, Top: 0, Right: 1, Bottom: 1}
@@ -1739,22 +1795,25 @@ func (b *windowsBackend) transferZeroCopyLocked(w, h int) (gpu.ExternalTextureDe
 		// Active driver/MF pipeline requires BGRA for TransferVideoFrame.
 		b.nv12Rejected = true
 		if err := b.ensureRingLocked(w, h); err != nil {
-			return gpu.ExternalTextureDesc{}, false
+			return gpu.ExternalTextureDesc{}, winTransferFallback
 		}
 		slot, slotIdx = b.ring.acquireSlot()
 		if slot == nil {
-			return gpu.ExternalTextureDesc{}, false
+			b.stateMu.Lock()
+			b.framesDropped++
+			b.stateMu.Unlock()
+			return gpu.ExternalTextureDesc{}, winTransferDropped
 		}
 		hr = mfEngineTransferVideoFrame(b.mfEngine, slot.tex, &srcRect, &dstRect, &border)
 	}
 	if hrFailed(hr) {
-		return gpu.ExternalTextureDesc{}, false
+		return gpu.ExternalTextureDesc{}, winTransferFallback
 	}
 
 	fence := b.sharedFence
 	sigVal := fence.val.Add(1)
 	if hr := d3d11Ctx4Signal(b.d3dCtx4, fence.fence, sigVal); hrFailed(hr) {
-		return gpu.ExternalTextureDesc{}, false
+		return gpu.ExternalTextureDesc{}, winTransferFallback
 	}
 	// Flush D3D11 immediate context so the GPU command buffer containing
 	// TransferVideoFrame + Signal is submitted before D3D12 waits on the fence.
@@ -1788,7 +1847,7 @@ func (b *windowsBackend) transferZeroCopyLocked(w, h int) (gpu.ExternalTextureDe
 			fence.release()
 		}),
 	}
-	return desc, true
+	return desc, winTransferOK
 }
 
 func (b *windowsBackend) ensureStagingLocked(w, h int) error {

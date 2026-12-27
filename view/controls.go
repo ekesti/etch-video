@@ -663,7 +663,7 @@ func renderDefaultScrubber(c *ui.Ctx, p *ControlsParts, st *controlsState, seekS
 	if maxSec < 0 {
 		maxSec = 0
 	}
-	pct := float32(p.Progress * 100)
+	frac := float32(min(max(p.Progress, 0), 1))
 	trackH := p.Theme.TrackHeight
 	thumbSz := p.Theme.ThumbSize
 
@@ -718,13 +718,13 @@ func renderDefaultScrubber(c *ui.Ctx, p *ControlsParts, st *controlsState, seekS
 		ui.Box(c).
 			Absolute().
 			Pos(0, max((thumbSz+8-trackH)*0.5, 0)).
-			Size(ui.Pct(100), ui.Px(trackH)).
+			Size(ui.Pct(1), ui.Px(trackH)).
 			Radius(trackH * 0.5).
 			Bg(p.Theme.Track).
 			Input(ui.Input{PassThrough: true}).
 			Body(func() {
 				ui.Box(c).
-					Size(ui.Pct(pct), ui.Pct(100)).
+					Size(ui.Pct(frac), ui.Pct(1)).
 					Radius(trackH * 0.5).
 					Bg(p.Theme.Accent).
 					Input(ui.Input{PassThrough: true})
@@ -775,7 +775,7 @@ func renderDefaultVolume(c *ui.Ctx, p *ControlsParts, st *controlsState) {
 		if p.Muted {
 			effectiveVol = 0
 		}
-		volPct := float32(media.ClampVolume(effectiveVol) * 100)
+		volFrac := float32(media.ClampVolume(effectiveVol))
 		trackH := p.Theme.TrackHeight
 		player := p.Player
 
@@ -822,13 +822,13 @@ func renderDefaultVolume(c *ui.Ctx, p *ControlsParts, st *controlsState) {
 				ui.Box(c).
 					Absolute().
 					Pos(0, max((20-trackH)*0.5, 0)).
-					Size(ui.Pct(100), ui.Px(trackH)).
+					Size(ui.Pct(1), ui.Px(trackH)).
 					Radius(trackH * 0.5).
 					Bg(p.Theme.Track).
 					Input(ui.Input{PassThrough: true}).
 					Body(func() {
 						ui.Box(c).
-							Size(ui.Pct(volPct), ui.Pct(100)).
+							Size(ui.Pct(volFrac), ui.Pct(1)).
 							Radius(trackH * 0.5).
 							Bg(p.Theme.Accent).
 							Input(ui.Input{PassThrough: true})

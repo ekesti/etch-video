@@ -652,3 +652,112 @@ func TestFormatClock(t *testing.T) {
 		}
 	}
 }
+
+func TestControlsSeekAndVolumeTrackBoundsNoOverflow(t *testing.T) {
+	t.Parallel()
+
+	mock := engine.NewMock(engine.MockConfig{
+		Width:    160,
+		Height:   90,
+		Duration: 100 * time.Second,
+		Format:   gpu.TexFormatNV12,
+	}, media.Options{Volume: 0.65, Rate: 1.0}, media.Callbacks{})
+	player := view.NewPlayerWithBackend(mock)
+	defer player.Close()
+	if err := player.Open("clip.mp4"); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := player.Seek(45 * time.Second); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		ui.Col(c).Fill().PadAll(8).Body(func() {
+			view.Controls(c, player, view.ControlsOpts{
+				TestID: "video-controls",
+			})
+		})
+	}, uitest.TestRootOpts{Width: 720, Height: 120, Scale: 1, Backend: uitest.BackendSoftware})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	tv.StepFrame(0)
+	tv.AssertNoDevWarnings(t)
+
+	absDiff := func(a, b float64) float64 {
+		if a > b {
+			return a - b
+		}
+		return b - a
+	}
+
+	inspect := func(wantSeekFrac, wantVolFrac float64) {
+		t.Helper()
+		snap := tv.Root().Dev().TreeSnapshot()
+		byID := make(map[ui.NodeID]ui.DevNodeInfo, len(snap))
+		children := make(map[ui.NodeID][]ui.DevNodeInfo, len(snap))
+		var seekNode, volNode ui.DevNodeInfo
+		for _, n := range snap {
+			byID[n.ID] = n
+			children[n.Parent] = append(children[n.Parent], n)
+			switch n.TestID {
+			case "video-seek":
+				seekNode = n
+			case "video-volume":
+				volNode = n
+			}
+		}
+		if seekNode.ID == 0 || volNode.ID == 0 {
+			t.Fatalf("missing controls nodes: seek=%v vol=%v", seekNode.ID, volNode.ID)
+		}
+
+		// Every visible node must stay strictly inside its parent bounds (no 100x Pct explosion).
+		for _, n := range snap {
+			p, ok := byID[n.Parent]
+			if !ok || !n.Visible || p.Bounds.W <= 0 || p.Bounds.H <= 0 {
+				continue
+			}
+			if n.Bounds.X < p.Bounds.X-0.5 || n.Bounds.X+n.Bounds.W > p.Bounds.X+p.Bounds.W+0.5 ||
+				n.Bounds.Y < p.Bounds.Y-0.5 || n.Bounds.Y+n.Bounds.H > p.Bounds.Y+p.Bounds.H+0.5 {
+				t.Fatalf("parent_overflow: node id=%d testid=%q bounds=%+v overflows parent id=%d testid=%q bounds=%+v",
+					n.ID, n.TestID, n.Bounds, p.ID, p.TestID, p.Bounds)
+			}
+		}
+
+		checkSlider := func(name string, slider ui.DevNodeInfo, wantFrac float64) {
+			t.Helper()
+			tracks := children[slider.ID]
+			if len(tracks) != 1 {
+				t.Fatalf("%s track children = %d, want 1", name, len(tracks))
+			}
+			track := tracks[0]
+			if absDiff(track.Bounds.W, slider.Bounds.W) > 1.0 {
+				t.Fatalf("%s track width = %.2f, want %.2f (100%% of slider)", name, track.Bounds.W, slider.Bounds.W)
+			}
+			fills := children[track.ID]
+			if len(fills) != 1 {
+				t.Fatalf("%s fill children = %d, want 1", name, len(fills))
+			}
+			fill := fills[0]
+			wantFillW := track.Bounds.W * wantFrac
+			if absDiff(fill.Bounds.W, wantFillW) > 1.5 {
+				t.Fatalf("%s fill width = %.2f, want %.2f (%.0f%% of %.2f)", name, fill.Bounds.W, wantFillW, wantFrac*100, track.Bounds.W)
+			}
+			if absDiff(fill.Bounds.H, track.Bounds.H) > 0.5 {
+				t.Fatalf("%s fill height = %.2f, want %.2f (100%% of track)", name, fill.Bounds.H, track.Bounds.H)
+			}
+		}
+
+		checkSlider("video-seek", seekNode, wantSeekFrac)
+		checkSlider("video-volume", volNode, wantVolFrac)
+	}
+
+	inspect(0.45, 0.65)
+
+	// Mute should collapse volume fill width to 0 without overflowing.
+	tv.ClickTestID(t, "video-mute")
+	tv.StepFrame(16 * time.Millisecond)
+	inspect(0.45, 0.0)
+}
